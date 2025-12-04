@@ -1,0 +1,354 @@
+---
+author: Maile Corso
+title: "Venice, Italy Sea Level Trend Analysis - GEO6938 Final Project"
+output: html_notebook
+---
+
+
+```{r}
+
+library(dplyr)
+library(lubridate)
+library(stringr)
+library(extRemes)
+library(boot)
+
+setwd('C:\\Users\\maile\\work\\geo6938\\final proj') 
+df <- read.csv('venezia-punta_salute-italy-comune_venezia.csv', header = TRUE)
+
+#easier to work with datetime from date + hh
+df_parsed <- df %>%
+  mutate(
+    # trim spaces just in case
+    date = str_trim(date),
+    hh   = str_trim(hh),
+
+    # parse date in m/d/Y format; change to d/m/Y if your data is day-first
+    date_only = mdy(date),
+
+    # parse time; hms() handles "H:M:S"
+    time_only = hms(hh),
+
+    # combine into POSIXct
+    datetime  = as_datetime(date_only + time_only)
+  )
+
+#apply filter for data that is deemed good quality by GELSA
+df_good <- df_parsed %>%
+  filter(is.na(data.qual) | data.qual == 1,
+         is.na(data.qual.2) | data.qual.2 == 1)
+
+#compute monthly maximum sea level
+monthly_max <- df_good %>%
+  mutate(
+    year  = year(datetime),
+    month = month(datetime)  # numeric 1-12; use label = TRUE for names
+    # month = month(datetime, label = TRUE, abbr = TRUE)  # "Jan", "Feb", ...
+  ) %>%
+  group_by(year, month) %>%
+  summarise(
+    sea_level_max = max(sea.level..m., na.rm = TRUE),
+    .groups = "drop"
+  )
+
+#clean data frame with year, month, and monthly max
+monthly_max
+
+```
+
+
+
+
+```{r}
+plot(monthly_max$month, monthly_max$sea_level_max,
+     main = ("Monthly Sea Level Maximum Organized by Month"),
+     ylab = ("Month"),
+     xlab = ("Maximum Sea Level (m)")
+)
+```
+```{r}
+x <- 1:12
+
+# location parameter
+plot(x, monthlyLocation, type = "b", pch = 16, cex = 1.4,
+     xlab = "Month", ylab = "Location Parameter",
+     main = "Monthly GEV Location")
+
+# scale parameter
+plot(x, monthlyScale, type = "b", pch = 16, cex = 1.4,
+     xlab = "Month", ylab = "Scale Parameter",
+     main = "Monthly GEV Scale")
+
+# shape parameter
+plot(x, monthlyShape, type = "b", pch = 16, cex = 1.4,
+     xlab = "Month", ylab = "Shape Parameter",
+     main = "Monthly GEV Shape")
+
+```
+Location and scale do nice job at capturing trends of acqua alta, shape shows no significant trend
+
+```{r}
+
+#use og dataframe
+dt <- as.POSIXct(paste(df$date, df$hh), format = "%m/%d/%Y %H:%M:%S", tz = "UTC")
+
+#filtering again to GELSA data quality
+keep <- (is.na(df$data.qual)  | df$data.qual  == 1) &
+        (is.na(df$data.qual.2)| df$data.qual.2== 1)
+
+# year, month
+yr <- as.integer(format(dt, "%Y"))
+mo <- as.integer(format(dt, "%m"))
+
+# monthly maxima per (year, month)
+sea <- df$sea.level..m.
+monthly_max <- aggregate(
+  sea[keep],
+  by = list(year = yr[keep], month = mo[keep]),
+  FUN = function(x) max(x, na.rm = TRUE)
+)
+names(monthly_max)[3] <- "Max_Height"
+
+# representative day-of-year for each (year, month): use day 1
+doy <- as.integer(format(as.Date(
+  paste(monthly_max$year, monthly_max$month, 1, sep = "-")),
+  "%j"))
+
+#separate GEV for each month: parameters + 100-yr return levels (CI)
+months <- 1:12
+monthlyLocation <- monthlyScale <- monthlyShape <- numeric(12)
+monthlyReturnLevel_Low <- monthlyReturnLevel_Best <- monthlyReturnLevel_High <- numeric(12)
+
+for (k in months) {
+  xk <- monthly_max$Max_Height[monthly_max$month == k]
+  fitk <- fevd(x = xk)
+  p <- fitk$results$par
+  monthlyLocation[k] <- p[1]
+  monthlyScale[k]    <- p[2]
+  monthlyShape[k]    <- p[3]
+
+  rl <- return.level(fitk, return.period = 100, do.ci = TRUE)  # c(low, best, high)
+  monthlyReturnLevel_Low[k]  <- rl[1]
+  monthlyReturnLevel_Best[k] <- rl[2]
+  monthlyReturnLevel_High[k] <- rl[3]
+}
+
+#non-stationary GEV: annual harmonic in location
+monthmax <- monthly_max$Max_Height
+
+fit0 <- fevd(monthmax)  
+fit1 <- fevd(monthmax,
+             location.fun = ~ cos(2 * pi * doy / 365.25) +
+                             sin(2 * pi * doy / 365.25))
+
+# return levels by month from non-stationary fit
+doy12 <- as.integer(format(as.Date(paste(2000, months, 1, sep = "-")), "%j"))
+vq <- make.qcov(fit1, vals = list(
+  mu1 = cos(2 * pi * doy12 / 365.25),
+  mu2 = sin(2 * pi * doy12 / 365.25)
+))
+RL_all <- return.level(fit1, return.period = 100, qcov = vq, do.ci = TRUE)
+RL_best <- RL_all[,2]; RL_u <- RL_all[,3]; RL_l <- RL_all[,1]
+
+#monthly GEV 100-yr return levels with CI + non-stationary overlay
+x <- months
+ylim <- range(monthlyReturnLevel_Low, monthlyReturnLevel_High, RL_l, RL_u, na.rm = TRUE)
+
+par(mfrow = c(1,1))
+plot(x, monthlyReturnLevel_Best, ylim = ylim, ylab = "100-yr return level (m)",
+     main = ("Sea Level - Venice 
+     Stationary Monthly GEV vs Seasonal Non-Stationary (Location) GEV"),
+     xlab = "month", pch = 16, cex = 1.4)
+arrows(x0 = x, y0 = monthlyReturnLevel_Low, x1 = x, y1 = monthlyReturnLevel_High,
+       code = 3, angle = 90, length = 0.08)
+lines(x, RL_best, lwd = 2)
+lines(x, RL_u, lty = 2)
+lines(x, RL_l, lty = 2)
+legend("top",
+       c("Monthly GEV", "Non-Stat GEV", "Non-Stat GEV 95% CI"),
+       col = c("black","black","black"), pch = c(16, NA, NA), lty = c(NA, 1, 2), cex = 0.85)
+
+```
+```{r}
+
+#non-stationary GEV: annual harmonic in SCALE (σ), not location
+monthmax <- monthly_max$Max_Height
+
+fit0 <- fevd(monthmax)
+
+#model seasonality in the SCALE parameter via annual harmonic
+fit1 <- fevd(monthmax,
+             scale.fun = ~ cos(2 * pi * doy / 365.25) +
+                          sin(2 * pi * doy / 365.25))
+
+#return levels by month from non-stationary scale fit
+doy12 <- as.integer(format(as.Date(paste(2000, months, 1, sep = "-")), "%j"))
+vq <- make.qcov(fit1, vals = list(
+  sigma1 = cos(2 * pi * doy12 / 365.25),
+  sigma2 = sin(2 * pi * doy12 / 365.25)
+))
+RL_all  <- return.level(fit1, return.period = 100, qcov = vq, do.ci = TRUE)
+RL_best <- RL_all[,2]; RL_u <- RL_all[,3]; RL_l <- RL_all[,1]
+
+#monthly GEV 100-yr return levels with CI + non-stationary overlay
+x    <- months
+ylim <- range(monthlyReturnLevel_Low, monthlyReturnLevel_High, RL_l, RL_u, na.rm = TRUE)
+```
+```{r}
+par(mfrow = c(1,1))
+plot(x, monthlyReturnLevel_Best, ylim = ylim, ylab = "100-yr return level (m)",
+     main = ("Sea Level - Venice 
+     Stationary Monthly GEV vs Seasonal Non-Stationary (Scale) GEV"),
+     xlab = "month", pch = 16, cex = 1.4)
+arrows(x0 = x, y0 = monthlyReturnLevel_Low, x1 = x, y1 = monthlyReturnLevel_High,
+       code = 3, angle = 90, length = 0.08)
+lines(x, RL_best, lwd = 2)
+lines(x, RL_u, lty = 2)
+lines(x, RL_l, lty = 2)
+legend("top",
+       c("Monthly GEV", "Non-Stat GEV (scale)", "Non-Stat GEV 95% CI"),
+       col = c("black","black","black"), pch = c(16, NA, NA), lty = c(NA, 1, 2), cex = 0.85)
+
+```
+```{r}
+
+x     <- mydata$height
+month <- mydata$month
+time  <- seq_along(month) 
+
+# Fit stationary and non-stationary GEVs
+fit0 <- fevd(x)                          # stationary
+fit1 <- fevd(x, location.fun = ~ time)   # location varies linearly with time
+
+# Likelihood ratio test: does adding a time trend significantly improve fit?
+lrt <- lr.test(fit0, fit1)
+print(lrt)
+
+# Quick decision summary at alpha = 0.05
+alpha <- 0.05
+pval  <- lrt$Pr
+cat("LR test p-value:", pval,
+    ifelse(pval < alpha, "→ Trend SIGNIFICANT (non-stationary needed).",
+                      "→ Trend not significant (stationary adequate)."), "\n")
+
+# (Optional) Peek at parameters and implied mu(t)
+mu0 <- fit1$results$par[1]
+mu1 <- fit1$results$par[2]
+sig <- fit1$results$par[3]
+xi  <- fit1$results$par[4]
+mu  <- mu0 + mu1 * time
+
+```
+```{r}
+monthly_max <- aggregate(sea[keep],
+                         by = list(year = yr[keep], month = mo[keep]),
+                         FUN = function(x) max(x, na.rm = TRUE))
+names(monthly_max)[3] <- "height"
+
+# Restrict to 1983–2014, sort, build plotting date (middle of month)
+mydata <- subset(monthly_max, year >= 1983 & year <= 2014)
+mydata <- mydata[order(mydata$year, mydata$month), ]
+mydata$date <- as.Date(paste(mydata$year, mydata$month, 15, sep = "-"))
+
+#convenience vectors
+x     <- mydata$height
+time  <- seq_along(x)                    
+RP_mo <- 100 * 12                        # 100 years in months
+
+#non-stationary GEV (location ~ time), RL curve without CI
+fit1 <- fevd(x, location.fun = ~ time)
+v    <- make.qcov(fit1, vals = list(mu1 = time))
+
+RL_mat <- return.level(fit1, return.period = RP_mo, qcov = v, do.ci = FALSE)
+RL     <- as.numeric(RL_mat)             # 100-yr RL at each month
+
+#bootstrap pointwise CI for RL(t)
+boot_fun <- function(data, indices) {
+  d <- data[indices, ]                   # pairs bootstrap (x, time)
+  fit_boot <- fevd(d$x, location.fun = ~ d$time)
+  RL_boot  <- return.level(fit_boot, return.period = RP_mo, qcov = v, do.ci = FALSE)
+  as.numeric(RL_boot)                    # vector RL(t) over original time grid
+}
+
+set.seed(123)
+boot_results <- boot(data = data.frame(x = x, time = time),
+                     statistic = boot_fun, R = 300)
+
+# pointwise 95% CI across bootstrap replicates
+RL_lower <- apply(boot_results$t, 2, quantile, probs = 0.025, na.rm = TRUE)
+RL_upper <- apply(boot_results$t, 2, quantile, probs = 0.975, na.rm = TRUE)
+
+```
+```{r}
+plot(mydata$date, x, type = "l", ylim = c(0.4,2.0),
+     ylab = "Sea Level (m)", xlab = "Time",
+     main = "Monthly Maxima (1983–2014)\nNon-stationary 100-Year Return Level with Bootstrap CI")
+points(mydata$date, x, pch = 16, col = "red")
+
+polygon(c(mydata$date, rev(mydata$date)),
+        c(RL_lower,     rev(RL_upper)),
+        col = rgb(0, 0, 1, 0.2), border = NA)
+
+lines(mydata$date, RL, col = "blue", lwd = 2)
+legend("bottomleft",
+       legend = c("Monthly Max", "100-yr RL", "95% CI band"),
+       col = c("red", "blue", rgb(0,0,1,0.4)),
+       lty = c(NA, 1, 1), pch = c(16, NA, NA), bty = "n")
+RL
+```
+```{r}
+
+date_only <- as.Date(dt)
+
+daily_max <- aggregate(sea[keep],
+                       by = list(date = date_only[keep]),
+                       FUN = function(x) max(x, na.rm = TRUE))
+names(daily_max)[2] <- "height"
+
+#add doy
+daily_max$date <- as.Date(daily_max$date)
+daily_max$yday <- as.numeric(format(daily_max$date, "%j"))  # 1..365 (or 366)
+
+#seasonal gev
+x       <- daily_max$height
+timeDOY <- daily_max$yday
+
+#non-stationary in location with annual cycle
+fit_ns <- fevd(x, location.fun = ~ cos(2*pi*timeDOY/365.25) +
+                         sin(2*pi*timeDOY/365.25))
+
+fit0 <- fevd(x)
+
+#compute 100-year return levels for each DOY (pointwise curve)
+#daily block maxima ⇒ 100-year return period is 100 * 365.25 days
+RP_days <- 100 * 365.25
+
+#create canonical DOY grid (1..365) to visualize the seasonal cycle
+doy_unique <- 1:365
+
+#covariate matrix for the DOY grid (matches the harmonics used in location.fun)
+v <- make.qcov(fit_ns, vals = list(
+  mu1 = cos(2 * pi * doy_unique / 365.25),
+  mu2 = sin(2 * pi * doy_unique / 365.25)
+))
+
+#return levels with CI on the DOY grid
+RL_all <- return.level(fit_ns, return.period = RP_days, qcov = v, do.ci = TRUE)
+
+RL   <- RL_all[,2]  # best estimate
+RL_l <- RL_all[,1]  # lower CI
+RL_u <- RL_all[,3]  # upper CI
+
+#100-year return level curve over DOY with CI band
+ylim <- range(RL_l, RL_u, na.rm = TRUE)
+
+plot(doy_unique, RL, type = "l", lwd = 2, col = "blue",
+     xlab = "Day of Year", ylab = "100-year Return Level (m)",
+     ylim = ylim,
+     main = "Daily Max Sea Level — 100-year RL by DOY (Seasonal Location)")
+lines(doy_unique, RL_l, lty = 2, col = "blue")
+lines(doy_unique, RL_u, lty = 2, col = "blue")
+
+```
+Originally in my code, this daily max data was showing as being at return levels closer to the 1-1.1m range. This one instead is showing more realistic values in respect to the data because of the accounting for the facts that we are using daily data for a block maxima as addressed in line 340. Future work could focus on using peak over threshold values and decluster this data and see how the harmonics change in this data as this looks to be peaking in fall as opposed to the winter peaking for the monthly max data. 
+
